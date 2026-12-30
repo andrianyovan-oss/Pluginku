@@ -2,7 +2,7 @@
 #include <mod/logger.h>
 #include <mod/flogger.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 1.2, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 1.3, Andrian)
 
 FLogger file_log("log.txt");
 
@@ -13,14 +13,16 @@ typedef void  (*KillCtor_t)(void*, void*, int, unsigned, unsigned, unsigned, int
 typedef void  (*AddResp_t)(void*, void*, bool);
 
 uintptr_t pPlayers = 0, pPedPoolVar = 0, pIntelPoolVar = 0;
-GetSource_t GetSource; GetPed_t GetPed; TaskNew_t TaskNew;
-KillCtor_t KillCtor; AddResp_t AddResp;
+GetSource_t GetSource;
+GetPed_t GetPed;
+TaskNew_t TaskNew;
+KillCtor_t KillCtor;
+AddResp_t AddResp;
 int intelOff = -1;
 int frameCount = 0;
 bool diagDone = false;
 
 static inline int ModelOf(uintptr_t e) { return *(unsigned short*)(e + 0x26); }
-static inline int TypeOf(uintptr_t e) { return *(unsigned char*)(e + 0x36) & 7; }
 static inline bool IsCop(int m) { return (m >= 280 && m <= 286) || m == 288; }
 
 static bool PosOf(uintptr_t e, float* o)
@@ -49,6 +51,20 @@ static int FindIntelOff(uintptr_t ped)
     return -1;
 }
 
+static bool InPedPool(uintptr_t e)
+{
+    uintptr_t pool = *(uintptr_t*)pPedPoolVar;
+    if(!pool) return false;
+    unsigned char* map = *(unsigned char**)(pool + 4);
+    int size = *(int*)(pool + 8);
+    for(int i = 0; i < size; i++)
+    {
+        if(map[i] & 0x80) continue;
+        if((uintptr_t)GetPed((i << 8) | map[i]) == e) return true;
+    }
+    return false;
+}
+
 DECL_HOOKv(PlayerDamage, void* self, void* ev)
 {
     PlayerDamage(self, ev);
@@ -57,7 +73,7 @@ DECL_HOOKv(PlayerDamage, void* self, void* ev)
     if(!player || (uintptr_t)self != player) return;
 
     uintptr_t atk = (uintptr_t)GetSource(ev);
-    if(!atk || atk == player || TypeOf(atk) != 3 || IsCop(ModelOf(atk))) return;
+    if(!atk || atk == player || !InPedPool(atk) || IsCop(ModelOf(atk))) return;
 
     if(intelOff < 0) intelOff = FindIntelOff(player);
     if(intelOff < 0) return;
@@ -105,7 +121,6 @@ DECL_HOOKv(TimerUpdate)
     intelOff = FindIntelOff(player);
     file_log.Write("== DIAGNOSTIK ==");
     file_log.Write("model CJ (harus 0): %d", ModelOf(player));
-    file_log.Write("type CJ (harus 3): %d", TypeOf(player));
     file_log.Write("pos ok=%d x=%.1f y=%.1f z=%.1f", ok, p[0], p[1], p[2]);
     file_log.Write("offset intelligence: %d", intelOff);
 }
