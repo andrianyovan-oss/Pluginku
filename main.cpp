@@ -4,11 +4,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <math.h>
 #include <time.h>
 #include <sys/stat.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 1.9, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 2.0, Andrian)
 
 FLogger file_log("log.txt");
 
@@ -357,15 +358,23 @@ struct Vest { uintptr_t cop; void* obj; CVec last; };
 Vest vests[32];
 int nVest = 0;
 
+static void KillObj(void* obj)
+{
+    WorldRemove(obj);
+    ObjDelete(obj);
+}
+
 static void RemoveVestAt(int i)
 {
-    if(vests[i].obj)
-    {
-        WorldRemove(vests[i].obj);
-        ObjDelete(vests[i].obj);
-    }
+    if(vests[i].obj) KillObj(vests[i].obj);
     vests[i] = vests[nVest - 1];
     nVest--;
+}
+
+static void NoCollision(void* obj)
+{
+    uint32_t* fl = (uint32_t*)((uintptr_t)obj + 0x1C);
+    if((*fl & 0x81) == 0x81) *fl &= ~1u;
 }
 
 static bool VestOffset(uintptr_t cop, CVec* out)
@@ -443,11 +452,20 @@ static void FollowVests()
         if(!ok || !IsCop(ModelOf(cop))) { RemoveVestAt(i); continue; }
 
         if(!vests[i].obj) continue;
+
+        if(CopInVehicle(cop))
+        {
+            KillObj(vests[i].obj);
+            vests[i].obj = NULL;
+            continue;
+        }
+
         CVec off;
         if(!VestOffset(cop, &off)) continue;
         float d = fabsf(off.x - vests[i].last.x) + fabsf(off.y - vests[i].last.y) + fabsf(off.z - vests[i].last.z);
         if(d < 0.01f) continue;
         AttachEnt(vests[i].obj, (void*)cop, off, rot);
+        NoCollision(vests[i].obj);
         vests[i].last = off;
     }
 }
@@ -471,7 +489,7 @@ static void DiscoverVests()
 
         void* obj = NULL;
         CVec off = { cVOffX, cVOffY, cVOffZ };
-        if((rand() % 100) < cVestChance)
+        if(!CopInVehicle(cop) && (rand() % 100) < cVestChance)
         {
             int mdl = vestPool[rand() % vestPoolN];
             obj = ObjCreate(mdl, false);
@@ -485,9 +503,11 @@ static void DiscoverVests()
                 if(cDebug && logCount < 40)
                 {
                     logCount++;
+                    file_log.Write("flags rompi sebelum=%08x", *(uint32_t*)((uintptr_t)obj + 0x1C));
                     file_log.Write("rompi model %d ke polisi %d off=%.2f %.2f %.2f",
                                    mdl, ModelOf(cop), off.x, off.y, off.z);
                 }
+                NoCollision(obj);
             }
         }
         vests[nVest].cop = cop;
