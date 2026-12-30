@@ -2,42 +2,139 @@
 #include <mod/logger.h>
 #include <mod/flogger.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 1.1, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 1.2, Andrian)
 
 FLogger file_log("log.txt");
 
-uintptr_t pPlayers = 0;
+typedef void* (*GetSource_t)(void*);
+typedef void* (*GetPed_t)(int);
+typedef void* (*TaskNew_t)(unsigned);
+typedef void  (*KillCtor_t)(void*, void*, int, unsigned, unsigned, unsigned, int);
+typedef void  (*AddResp_t)(void*, void*, bool);
+
+uintptr_t pPlayers = 0, pPedPoolVar = 0, pIntelPoolVar = 0;
+GetSource_t GetSource; GetPed_t GetPed; TaskNew_t TaskNew;
+KillCtor_t KillCtor; AddResp_t AddResp;
+int intelOff = -1;
 int frameCount = 0;
-bool sudahDiberi = false;
+bool diagDone = false;
+
+static inline int ModelOf(uintptr_t e) { return *(unsigned short*)(e + 0x26); }
+static inline int TypeOf(uintptr_t e) { return *(unsigned char*)(e + 0x36) & 7; }
+static inline bool IsCop(int m) { return (m >= 280 && m <= 286) || m == 288; }
+
+static bool PosOf(uintptr_t e, float* o)
+{
+    uintptr_t m = *(uintptr_t*)(e + 0x14);
+    if(!m) return false;
+    o[0] = *(float*)(m + 0x30);
+    o[1] = *(float*)(m + 0x34);
+    o[2] = *(float*)(m + 0x38);
+    return true;
+}
+
+static int FindIntelOff(uintptr_t ped)
+{
+    uintptr_t pool = *(uintptr_t*)pIntelPoolVar;
+    if(!pool) return -1;
+    uintptr_t objs = *(uintptr_t*)pool;
+    int size = *(int*)(pool + 8);
+    if(!objs || size <= 0) return -1;
+    for(int off = 0x100; off < 0x700; off += 4)
+    {
+        uintptr_t p = *(uintptr_t*)(ped + off);
+        if(p >= objs && p < objs + (uintptr_t)size * 0x400 && *(uintptr_t*)p == ped)
+            return off;
+    }
+    return -1;
+}
+
+DECL_HOOKv(PlayerDamage, void* self, void* ev)
+{
+    PlayerDamage(self, ev);
+
+    uintptr_t player = *(uintptr_t*)pPlayers;
+    if(!player || (uintptr_t)self != player) return;
+
+    uintptr_t atk = (uintptr_t)GetSource(ev);
+    if(!atk || atk == player || TypeOf(atk) != 3 || IsCop(ModelOf(atk))) return;
+
+    if(intelOff < 0) intelOff = FindIntelOff(player);
+    if(intelOff < 0) return;
+
+    float pp[3];
+    if(!PosOf(player, pp)) return;
+
+    uintptr_t pool = *(uintptr_t*)pPedPoolVar;
+    if(!pool) return;
+    unsigned char* map = *(unsigned char**)(pool + 4);
+    int size = *(int*)(pool + 8);
+
+    for(int i = 0; i < size; i++)
+    {
+        if(map[i] & 0x80) continue;
+        uintptr_t cop = (uintptr_t)GetPed((i << 8) | map[i]);
+        if(!cop || cop == player || cop == atk) continue;
+        if(!IsCop(ModelOf(cop))) continue;
+
+        float cp[3];
+        if(!PosOf(cop, cp)) continue;
+        float dx = cp[0] - pp[0], dy = cp[1] - pp[1];
+        if(dx * dx + dy * dy > 30.0f * 30.0f) continue;
+
+        uintptr_t intel = *(uintptr_t*)(cop + intelOff);
+        if(!intel) continue;
+
+        void* task = TaskNew(0x80);
+        KillCtor(task, (void*)atk, -1, 0, 0, 0, 1);
+        AddResp((void*)intel, task, false);
+    }
+}
 
 DECL_HOOKv(TimerUpdate)
 {
     TimerUpdate();
+    if(diagDone) return;
+    uintptr_t player = *(uintptr_t*)pPlayers;
+    if(!player) return;
+    if(++frameCount < 300) return;
+    diagDone = true;
 
-    if(sudahDiberi) return;
-    if(*(void**)pPlayers == nullptr) return; // pemain belum ada
-    if(++frameCount < 200) return;           // tunggu sebentar
-
-    *(int*)(pPlayers + 0xB8) += 1000000;     // uang (32-bit)
-    sudahDiberi = true;
-    file_log.Write("Uang berhasil ditambah!");
+    float p[3] = {0, 0, 0};
+    bool ok = PosOf(player, p);
+    intelOff = FindIntelOff(player);
+    file_log.Write("== DIAGNOSTIK ==");
+    file_log.Write("model CJ (harus 0): %d", ModelOf(player));
+    file_log.Write("type CJ (harus 3): %d", TypeOf(player));
+    file_log.Write("pos ok=%d x=%.1f y=%.1f z=%.1f", ok, p[0], p[1], p[2]);
+    file_log.Write("offset intelligence: %d", intelOff);
 }
 
 ON_MOD_LOAD()
 {
     logger->SetTag("PluginKu");
+    void* h = aml->GetLibHandle("libGTASA.so");
+    if(!h) return;
 
-    void* hGame = aml->GetLibHandle("libGTASA.so");
-    if(!hGame) return;
+    pPlayers      = aml->GetSym(h, "_ZN6CWorld7PlayersE");
+    pPedPoolVar   = aml->GetSym(h, "_ZN6CPools11ms_pPedPoolE");
+    pIntelPoolVar = aml->GetSym(h, "_ZN6CPools23ms_pPedIntelligencePoolE");
+    GetSource = (GetSource_t)aml->GetSym(h, "_ZNK12CEventDamage15GetSourceEntityEv");
+    GetPed    = (GetPed_t)aml->GetSym(h, "_ZN6CPools6GetPedEi");
+    TaskNew   = (TaskNew_t)aml->GetSym(h, "_ZN5CTasknwEj");
+    KillCtor  = (KillCtor_t)aml->GetSym(h, "_ZN25CTaskComplexKillPedOnFootC2EP4CPedijjji");
+    AddResp   = (AddResp_t)aml->GetSym(h, "_ZN16CPedIntelligence27AddTaskEventResponseNonTempEP5CTaskb");
+    uintptr_t pTimer = aml->GetSym(h, "_ZN6CTimer6UpdateEv");
+    uintptr_t pDmg   = aml->GetSym(h, "_ZN10CPlayerPed36MakeGroupRespondToPlayerTakingDamageERK12CEventDamage");
 
-    pPlayers = aml->GetSym(hGame, "_ZN6CWorld7PlayersE");
-    uintptr_t pTimer = aml->GetSym(hGame, "_ZN6CTimer6UpdateEv");
-    if(!pPlayers || !pTimer)
+    if(!pPlayers || !pPedPoolVar || !pIntelPoolVar || !GetSource || !GetPed ||
+       !TaskNew || !KillCtor || !AddResp || !pTimer || !pDmg)
     {
-        file_log.Write("Simbol game tidak ditemukan");
+        file_log.Write("Ada simbol yang tidak ditemukan");
         return;
     }
 
     HOOK(TimerUpdate, pTimer);
-    file_log.Write("Plugin uang siap!");
+    HOOK(PlayerDamage, pDmg);
+    file_log.Write("Plugin polisi siap");
 }
