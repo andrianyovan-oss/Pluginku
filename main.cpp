@@ -4,10 +4,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include <time.h>
 #include <sys/stat.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 1.8, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 1.9, Andrian)
 
 FLogger file_log("log.txt");
 
@@ -28,6 +29,7 @@ typedef void  (*Void1_t)(void*);
 typedef void  (*Attach_t)(void*, void*, CVec, CVec);
 typedef void  (*Req_t)(int, int);
 typedef void  (*LoadAll_t)(bool);
+typedef void  (*BonePos_t)(void*, CVec*, unsigned, bool);
 
 uintptr_t pPlayers = 0, pPedPoolVar = 0, pIntelPoolVar = 0, pVehPoolVar = 0;
 GetSource_t GetSource;
@@ -41,6 +43,7 @@ Void1_t WorldAdd = NULL, WorldRemove = NULL, ObjDelete = NULL;
 Attach_t AttachEnt = NULL;
 Req_t ReqModel = NULL;
 LoadAll_t LoadAllModels = NULL;
+BonePos_t BonePos = NULL;
 
 int intelOff = -1;
 int vehOff = -1;
@@ -55,9 +58,9 @@ float cRadius = 30.0f;
 int cMaxCops = 3, cReactChance = 100, cCooldownSec = 3, cDriveByStyle = 1;
 bool cIgnore[64], cCare[64];
 
-bool cVest = false;
-int cVestModel1 = 1580, cVestModel2 = 1576, cVestChance = 50;
-float cVOffX = 0.0f, cVOffY = 0.0f, cVOffZ = 0.25f;
+bool cVest = false, cVFollow = true;
+int cVestModel1 = 1580, cVestModel2 = 1576, cVestChance = 50, cVBone = 3;
+float cVOffX = 0.0f, cVOffY = 0.0f, cVOffZ = 0.0f;
 float cVRotX = 0.0f, cVRotY = 0.0f, cVRotZ = 0.0f;
 int vestPool[2];
 int vestPoolN = 0;
@@ -84,7 +87,8 @@ static void WriteDefaultConfig()
           "MaxCops=3\nReactChance=100\nCooldownSec=3\n\n"
           "[DriveBy]\nEnabled=1\nStyle=1\n\n"
           "[Vest]\nEnabled=0\nModel1=1580\nModel2=1576\nChance=50\n"
-          "OffsetX=0\nOffsetY=0\nOffsetZ=0.25\nRotX=0\nRotY=0\nRotZ=0\n\n"
+          "BoneFollow=1\nBone=3\n"
+          "OffsetX=0\nOffsetY=0\nOffsetZ=0\nRotX=0\nRotY=0\nRotZ=0\n\n"
           "[Crime]\nEnabled=0\nIgnoreCrimeAgainst=\nCareCrimeAgainst=\n", f);
     fclose(f);
 }
@@ -141,6 +145,8 @@ static void LoadConfig()
             else if(!strcmp(k, "Model1") || !strcmp(k, "ModelId")) cVestModel1 = atoi(v);
             else if(!strcmp(k, "Model2")) cVestModel2 = atoi(v);
             else if(!strcmp(k, "Chance")) cVestChance = atoi(v);
+            else if(!strcmp(k, "BoneFollow")) cVFollow = atoi(v) != 0;
+            else if(!strcmp(k, "Bone")) cVBone = atoi(v);
             else if(!strcmp(k, "OffsetX")) cVOffX = (float)atof(v);
             else if(!strcmp(k, "OffsetY")) cVOffY = (float)atof(v);
             else if(!strcmp(k, "OffsetZ")) cVOffZ = (float)atof(v);
@@ -165,6 +171,7 @@ static void LoadConfig()
     if(cCooldownSec < 0) cCooldownSec = 0;
     if(cVestChance < 0) cVestChance = 0;
     if(cVestChance > 100) cVestChance = 100;
+    if(cVBone < 0 || cVBone > 60) cVBone = 3;
 }
 
 static inline int ModelOf(uintptr_t e) { return *(unsigned short*)(e + 0x26); }
@@ -346,7 +353,7 @@ static void SendCops(uintptr_t victim, uintptr_t atk)
     }
 }
 
-struct Vest { uintptr_t cop; void* obj; };
+struct Vest { uintptr_t cop; void* obj; CVec last; };
 Vest vests[32];
 int nVest = 0;
 
@@ -359,6 +366,31 @@ static void RemoveVestAt(int i)
     }
     vests[i] = vests[nVest - 1];
     nVest--;
+}
+
+static bool VestOffset(uintptr_t cop, CVec* out)
+{
+    if(!cVFollow || !BonePos) return false;
+    if(!*(uintptr_t*)(cop + 0x18)) return false;
+    uintptr_t m = *(uintptr_t*)(cop + 0x14);
+    if(!m) return false;
+
+    CVec b = { 0, 0, 0 };
+    BonePos((void*)cop, &b, (unsigned)cVBone, false);
+
+    float dx = b.x - *(float*)(m + 0x30);
+    float dy = b.y - *(float*)(m + 0x34);
+    float dz = b.z - *(float*)(m + 0x38);
+    float* r = (float*)m;
+    float* u = (float*)(m + 0x10);
+    float* a = (float*)(m + 0x20);
+
+    out->x = dx * r[0] + dy * r[1] + dz * r[2] + cVOffX;
+    out->y = dx * u[0] + dy * u[1] + dz * u[2] + cVOffY;
+    out->z = dx * a[0] + dy * a[1] + dz * a[2] + cVOffZ;
+
+    if(fabsf(out->x) > 3.0f || fabsf(out->y) > 3.0f || fabsf(out->z) > 3.0f) return false;
+    return true;
 }
 
 static void SetupVest()
@@ -383,16 +415,45 @@ static void SetupVest()
     if(vestPoolN == 0) { file_log.Write("rompi: tidak ada model valid"); return; }
     LoadAllModels(false);
     vestReady = true;
+    file_log.Write("rompi: follow=%d bone=%d bonepos=%d", cVFollow, cVBone, BonePos != NULL);
 }
 
-static void UpdateVests()
+static void FollowVests()
 {
+    uintptr_t pool = *(uintptr_t*)pPedPoolVar;
+    if(!pool) return;
+    unsigned char* map = *(unsigned char**)(pool + 4);
+    int size = *(int*)(pool + 8);
+
+    uintptr_t valid[256];
+    int nv = 0;
+    for(int i = 0; i < size && nv < 256; i++)
+    {
+        if(map[i] & 0x80) continue;
+        uintptr_t p = (uintptr_t)GetPed((i << 8) | map[i]);
+        if(p) valid[nv++] = p;
+    }
+
+    CVec rot = { cVRotX, cVRotY, cVRotZ };
     for(int i = nVest - 1; i >= 0; i--)
     {
         uintptr_t cop = vests[i].cop;
-        if(!InPedPool(cop) || !IsCop(ModelOf(cop))) RemoveVestAt(i);
-    }
+        bool ok = false;
+        for(int j = 0; j < nv; j++) if(valid[j] == cop) { ok = true; break; }
+        if(!ok || !IsCop(ModelOf(cop))) { RemoveVestAt(i); continue; }
 
+        if(!vests[i].obj) continue;
+        CVec off;
+        if(!VestOffset(cop, &off)) continue;
+        float d = fabsf(off.x - vests[i].last.x) + fabsf(off.y - vests[i].last.y) + fabsf(off.z - vests[i].last.z);
+        if(d < 0.01f) continue;
+        AttachEnt(vests[i].obj, (void*)cop, off, rot);
+        vests[i].last = off;
+    }
+}
+
+static void DiscoverVests()
+{
     uintptr_t pool = *(uintptr_t*)pPedPoolVar;
     if(!pool) return;
     unsigned char* map = *(unsigned char**)(pool + 4);
@@ -409,6 +470,7 @@ static void UpdateVests()
         if(known) continue;
 
         void* obj = NULL;
+        CVec off = { cVOffX, cVOffY, cVOffZ };
         if((rand() % 100) < cVestChance)
         {
             int mdl = vestPool[rand() % vestPoolN];
@@ -416,18 +478,21 @@ static void UpdateVests()
             if(obj)
             {
                 WorldAdd(obj);
-                CVec off = { cVOffX, cVOffY, cVOffZ };
                 CVec rot = { cVRotX, cVRotY, cVRotZ };
+                CVec bo;
+                if(VestOffset(cop, &bo)) off = bo;
                 AttachEnt(obj, (void*)cop, off, rot);
                 if(cDebug && logCount < 40)
                 {
                     logCount++;
-                    file_log.Write("rompi model %d dipasang ke polisi model %d", mdl, ModelOf(cop));
+                    file_log.Write("rompi model %d ke polisi %d off=%.2f %.2f %.2f",
+                                   mdl, ModelOf(cop), off.x, off.y, off.z);
                 }
             }
         }
         vests[nVest].cop = cop;
         vests[nVest].obj = obj;
+        vests[nVest].last = off;
         nVest++;
     }
 }
@@ -491,7 +556,11 @@ DECL_HOOKv(TimerUpdate)
         }
     }
 
-    if(vestReady && cEnabled && (gFrame % 30) == 0) UpdateVests();
+    if(vestReady && cEnabled)
+    {
+        FollowVests();
+        if((gFrame % 30) == 0) DiscoverVests();
+    }
 
     if(diagDone || gFrame < 300) return;
     diagDone = true;
@@ -537,6 +606,7 @@ ON_MOD_LOAD()
     AttachEnt = (Attach_t)aml->GetSym(h, "_ZN9CPhysical20AttachEntityToEntityEP7CEntity7CVectorS2_");
     ReqModel  = (Req_t)aml->GetSym(h, "_ZN10CStreaming12RequestModelEii");
     LoadAllModels = (LoadAll_t)aml->GetSym(h, "_ZN10CStreaming22LoadAllRequestedModelsEb");
+    BonePos   = (BonePos_t)aml->GetSym(h, "_ZN4CPed15GetBonePositionER5RwV3djb");
     uintptr_t pTimer = aml->GetSym(h, "_ZN6CTimer6UpdateEv");
     uintptr_t pDmg   = aml->GetSym(h, "_ZN10CPlayerPed36MakeGroupRespondToPlayerTakingDamageERK12CEventDamage");
     uintptr_t pAff   = aml->GetSym(h, "_ZNK12CEventDamage10AffectsPedEP4CPed");
