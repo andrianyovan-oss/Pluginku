@@ -7,36 +7,38 @@
 #include <time.h>
 #include <sys/stat.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 1.5, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 1.6, Andrian)
 
 FLogger file_log("log.txt");
 
 #define CFG_DIR  "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/configs"
 #define CFG_FILE CFG_DIR "/PluginKu.ini"
 #define FPS_EST  30
-#define HEALTH_OFF 0x540
 
 typedef void* (*GetSource_t)(void*);
 typedef void* (*GetPed_t)(int);
 typedef void* (*TaskNew_t)(unsigned);
 typedef void  (*KillCtor_t)(void*, void*, int, unsigned, unsigned, unsigned, int);
 typedef void  (*AddResp_t)(void*, void*, bool);
+typedef void  (*DriveByCtor_t)(void*, void*, void*, float, signed char, signed char, bool);
 
-uintptr_t pPlayers = 0, pPedPoolVar = 0, pIntelPoolVar = 0;
+uintptr_t pPlayers = 0, pPedPoolVar = 0, pIntelPoolVar = 0, pVehPoolVar = 0;
 GetSource_t GetSource;
 GetPed_t GetPed;
 TaskNew_t TaskNew;
 KillCtor_t KillCtor;
 AddResp_t AddResp;
+DriveByCtor_t DriveByCtor = NULL;
 int intelOff = -1;
+int vehOff = -1;
 unsigned gFrame = 0;
 bool diagDone = false;
-int npcLogCount = 0;
+int logCount = 0;
 
 bool cEnabled = true, cProtectPlayer = true, cProtectNpc = true;
-bool cOnlyNearest = false, cCrimeRules = false, cDebug = true, cCheckDead = false;
+bool cOnlyNearest = false, cCrimeRules = false, cDebug = true, cDriveBy = true;
 float cRadius = 30.0f;
-int cMaxCops = 3, cReactChance = 100, cCooldownSec = 3;
+int cMaxCops = 3, cReactChance = 100, cCooldownSec = 3, cDriveByStyle = 1;
 bool cIgnore[64], cCare[64];
 
 static void ParseList(const char* v, bool* arr)
@@ -58,7 +60,8 @@ static void WriteDefaultConfig()
     if(!f) return;
     fputs("[Main]\nEnabled=1\nDebug=1\n\n"
           "[Reaction]\nProtectPlayer=1\nProtectNpc=1\nRadius=30\nOnlyNearest=0\n"
-          "MaxCops=3\nReactChance=100\nCooldownSec=3\nCheckDead=0\n\n"
+          "MaxCops=3\nReactChance=100\nCooldownSec=3\n\n"
+          "[DriveBy]\nEnabled=1\nStyle=1\n\n"
           "[Crime]\nEnabled=0\nIgnoreCrimeAgainst=\nCareCrimeAgainst=\n", f);
     fclose(f);
 }
@@ -103,7 +106,11 @@ static void LoadConfig()
             else if(!strcmp(k, "MaxCops")) cMaxCops = atoi(v);
             else if(!strcmp(k, "ReactChance")) cReactChance = atoi(v);
             else if(!strcmp(k, "CooldownSec")) cCooldownSec = atoi(v);
-            else if(!strcmp(k, "CheckDead")) cCheckDead = atoi(v) != 0;
+        }
+        else if(!strcmp(sec, "DriveBy"))
+        {
+            if(!strcmp(k, "Enabled")) cDriveBy = atoi(v) != 0;
+            else if(!strcmp(k, "Style")) cDriveByStyle = atoi(v);
         }
         else if(!strcmp(sec, "Crime"))
         {
@@ -124,7 +131,6 @@ static void LoadConfig()
 
 static inline int ModelOf(uintptr_t e) { return *(unsigned short*)(e + 0x26); }
 static inline bool IsCop(int m) { return (m >= 280 && m <= 286) || m == 288; }
-static inline float HealthOf(uintptr_t e) { return *(float*)(e + HEALTH_OFF); }
 
 static bool PosOf(uintptr_t e, float* o)
 {
@@ -166,12 +172,56 @@ static bool InPedPool(uintptr_t e)
     return false;
 }
 
-static void AssignKill(uintptr_t cop, uintptr_t atk)
+static bool InVehPool(uintptr_t p)
+{
+    if(!pVehPoolVar || !p || (p & 3)) return false;
+    uintptr_t pool = *(uintptr_t*)pVehPoolVar;
+    if(!pool) return false;
+    uintptr_t objs = *(uintptr_t*)pool;
+    int size = *(int*)(pool + 8);
+    if(!objs || size <= 0) return false;
+    return p >= objs && p < objs + (uintptr_t)size * 0x1000;
+}
+
+static bool VehHasPed(uintptr_t v, uintptr_t ped)
+{
+    for(int off = 0x100; off < 0x600; off += 4)
+        if(*(uintptr_t*)(v + off) == ped) return true;
+    return false;
+}
+
+static int FindVehOff(uintptr_t ped)
+{
+    for(int off = 0x200; off < 0x700; off += 4)
+    {
+        uintptr_t p = *(uintptr_t*)(ped + off);
+        if(InVehPool(p) && VehHasPed(p, ped)) return off;
+    }
+    return -1;
+}
+
+static bool CopInVehicle(uintptr_t cop)
+{
+    if(vehOff < 0) return false;
+    uintptr_t v = *(uintptr_t*)(cop + vehOff);
+    return InVehPool(v) && VehHasPed(v, cop);
+}
+
+static void AssignKill(uintptr_t cop, uintptr_t atk, bool inVeh)
 {
     uintptr_t intel = *(uintptr_t*)(cop + intelOff);
     if(!intel) return;
-    void* task = TaskNew(0x80);
-    KillCtor(task, (void*)atk, -1, 0, 0, 0, 1);
+    void* task;
+    if(inVeh && cDriveBy && DriveByCtor)
+    {
+        task = TaskNew(0x100);
+        DriveByCtor(task, (void*)atk, NULL, 70.0f, 70, (signed char)cDriveByStyle, false);
+    }
+    else
+    {
+        task = TaskNew(0x80);
+        KillCtor(task, (void*)atk, -1, 0, 0, 0, 1);
+    }
     AddResp((void*)intel, task, false);
 }
 
@@ -197,16 +247,15 @@ static bool OnCooldown(uintptr_t atk)
     return false;
 }
 
-struct Cand { uintptr_t cop; float d2; };
+struct Cand { uintptr_t cop; float d2; bool inVeh; };
 
 static void SendCops(uintptr_t victim, uintptr_t atk)
 {
     if(intelOff < 0) return;
-    if(cCheckDead && HealthOf(atk) <= 0.0f) return;
     if(OnCooldown(atk)) return;
     if(cReactChance < 100 && (rand() % 100) >= cReactChance)
     {
-        if(cDebug) file_log.Write("skip: ReactChance");
+        if(cDebug && logCount < 40) { logCount++; file_log.Write("skip: ReactChance"); }
         return;
     }
 
@@ -236,23 +285,26 @@ static void SendCops(uintptr_t victim, uintptr_t atk)
         if(d2 > r2) continue;
         cand[nc].cop = cop;
         cand[nc].d2 = d2;
+        cand[nc].inVeh = CopInVehicle(cop);
         nc++;
     }
 
-    int assigned = 0;
+    int assigned = 0, driveby = 0;
     while(assigned < cMaxCops && nc > 0)
     {
         int b = 0;
         for(int i = 1; i < nc; i++) if(cand[i].d2 < cand[b].d2) b = i;
-        AssignKill(cand[b].cop, atk);
+        AssignKill(cand[b].cop, atk, cand[b].inVeh);
+        if(cand[b].inVeh && cDriveBy && DriveByCtor) driveby++;
         cand[b] = cand[nc - 1];
         nc--;
         assigned++;
     }
-    if(cDebug && npcLogCount < 30)
+    if(cDebug && logCount < 40)
     {
-        npcLogCount++;
-        file_log.Write("polisi dikerahkan: %d", assigned);
+        logCount++;
+        file_log.Write("reaksi: korban=%d penyerang=%d polisi=%d driveby=%d",
+                       ModelOf(victim), ModelOf(atk), assigned, driveby);
     }
 }
 
@@ -284,8 +336,6 @@ DECL_HOOK(bool, EventDamage_AffectsPed, void* self, void* ped)
     if(!atk || atk == player || atk == vic || IsCop(ModelOf(atk))) return r;
     if(!InPedPool(vic) || !InPedPool(atk)) return r;
 
-    if(cDebug && npcLogCount < 30)
-        file_log.Write("NPC diserang: korban=%d penyerang=%d", ModelOf(vic), ModelOf(atk));
     SendCops(vic, atk);
     return r;
 }
@@ -303,9 +353,21 @@ DECL_HOOKv(TimerUpdate)
 {
     TimerUpdate();
     gFrame++;
-    if(diagDone) return;
+
     uintptr_t player = *(uintptr_t*)pPlayers;
-    if(!player || gFrame < 300) return;
+    if(!player) return;
+
+    if(vehOff < 0 && cDriveBy && DriveByCtor && (gFrame % 60) == 0)
+    {
+        int o = FindVehOff(player);
+        if(o >= 0)
+        {
+            vehOff = o;
+            file_log.Write("offset vehicle ketemu: %d", vehOff);
+        }
+    }
+
+    if(diagDone || gFrame < 300) return;
     diagDone = true;
 
     float p[3] = {0, 0, 0};
@@ -315,10 +377,10 @@ DECL_HOOKv(TimerUpdate)
     file_log.Write("model CJ (harus 0): %d", ModelOf(player));
     file_log.Write("pos ok=%d x=%.1f y=%.1f z=%.1f", ok, p[0], p[1], p[2]);
     file_log.Write("offset intelligence: %d", intelOff);
-    file_log.Write("health CJ (harus ~100): %.1f", HealthOf(player));
-    file_log.Write("config: enabled=%d player=%d npc=%d radius=%.0f maxcops=%d chance=%d cd=%d dead=%d crime=%d",
+    file_log.Write("driveby ctor ada=%d, pool kendaraan ada=%d", DriveByCtor != NULL, pVehPoolVar != 0);
+    file_log.Write("config: enabled=%d player=%d npc=%d radius=%.0f maxcops=%d chance=%d cd=%d driveby=%d style=%d crime=%d",
                    cEnabled, cProtectPlayer, cProtectNpc, cRadius, cMaxCops,
-                   cReactChance, cCooldownSec, cCheckDead, cCrimeRules);
+                   cReactChance, cCooldownSec, cDriveBy, cDriveByStyle, cCrimeRules);
 }
 
 ON_MOD_LOAD()
@@ -333,11 +395,13 @@ ON_MOD_LOAD()
     pPlayers      = aml->GetSym(h, "_ZN6CWorld7PlayersE");
     pPedPoolVar   = aml->GetSym(h, "_ZN6CPools11ms_pPedPoolE");
     pIntelPoolVar = aml->GetSym(h, "_ZN6CPools23ms_pPedIntelligencePoolE");
+    pVehPoolVar   = aml->GetSym(h, "_ZN6CPools15ms_pVehiclePoolE");
     GetSource = (GetSource_t)aml->GetSym(h, "_ZNK12CEventDamage15GetSourceEntityEv");
     GetPed    = (GetPed_t)aml->GetSym(h, "_ZN6CPools6GetPedEi");
     TaskNew   = (TaskNew_t)aml->GetSym(h, "_ZN5CTasknwEj");
     KillCtor  = (KillCtor_t)aml->GetSym(h, "_ZN25CTaskComplexKillPedOnFootC2EP4CPedijjji");
     AddResp   = (AddResp_t)aml->GetSym(h, "_ZN16CPedIntelligence27AddTaskEventResponseNonTempEP5CTaskb");
+    DriveByCtor = (DriveByCtor_t)aml->GetSym(h, "_ZN22CTaskSimpleGangDriveByC2EP7CEntityPK7CVectorfaab");
     uintptr_t pTimer = aml->GetSym(h, "_ZN6CTimer6UpdateEv");
     uintptr_t pDmg   = aml->GetSym(h, "_ZN10CPlayerPed36MakeGroupRespondToPlayerTakingDamageERK12CEventDamage");
     uintptr_t pAff   = aml->GetSym(h, "_ZNK12CEventDamage10AffectsPedEP4CPed");
