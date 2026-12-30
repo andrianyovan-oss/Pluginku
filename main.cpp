@@ -1,10 +1,17 @@
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <mod/flogger.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 1.3, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 1.4, Andrian)
 
 FLogger file_log("log.txt");
+
+#define CFG_DIR  "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/configs"
+#define CFG_FILE CFG_DIR "/PluginKu.ini"
 
 typedef void* (*GetSource_t)(void*);
 typedef void* (*GetPed_t)(int);
@@ -19,8 +26,82 @@ TaskNew_t TaskNew;
 KillCtor_t KillCtor;
 AddResp_t AddResp;
 int intelOff = -1;
-int frameCount = 0;
+unsigned gFrame = 0;
 bool diagDone = false;
+int npcLogCount = 0;
+
+bool cEnabled = true, cProtectPlayer = true, cProtectNpc = true;
+bool cOnlyNearest = false, cCrimeRules = false;
+float cRadius = 30.0f;
+bool cIgnore[64], cCare[64];
+
+static void ParseList(const char* v, bool* arr)
+{
+    const char* p = v;
+    while(*p)
+    {
+        while(*p && (*p < '0' || *p > '9')) p++;
+        if(!*p) break;
+        int n = atoi(p);
+        if(n >= 0 && n < 64) arr[n] = true;
+        while(*p >= '0' && *p <= '9') p++;
+    }
+}
+
+static void WriteDefaultConfig()
+{
+    FILE* f = fopen(CFG_FILE, "w");
+    if(!f) return;
+    fputs("[Main]\nEnabled=1\n\n"
+          "[Reaction]\nProtectPlayer=1\nProtectNpc=1\nRadius=30\nOnlyNearest=0\n\n"
+          "[Crime]\nEnabled=0\nIgnoreCrimeAgainst=\nCareCrimeAgainst=\n", f);
+    fclose(f);
+}
+
+static void LoadConfig()
+{
+    mkdir(CFG_DIR, 0777);
+    FILE* f = fopen(CFG_FILE, "r");
+    if(!f) { WriteDefaultConfig(); f = fopen(CFG_FILE, "r"); if(!f) return; }
+
+    char line[256], sec[64] = "";
+    while(fgets(line, sizeof(line), f))
+    {
+        char* s = line;
+        while(*s == ' ' || *s == '\t') s++;
+        size_t n = strlen(s);
+        while(n > 0 && (s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == ' ')) s[--n] = 0;
+        if(!*s || *s == ';' || *s == '#') continue;
+        if(*s == '[')
+        {
+            char* e = strchr(s, ']');
+            if(e) { *e = 0; strncpy(sec, s + 1, 63); sec[63] = 0; }
+            continue;
+        }
+        char* eq = strchr(s, '=');
+        if(!eq) continue;
+        *eq = 0;
+        const char* k = s;
+        const char* v = eq + 1;
+
+        if(!strcmp(sec, "Main") && !strcmp(k, "Enabled")) cEnabled = atoi(v) != 0;
+        else if(!strcmp(sec, "Reaction"))
+        {
+            if(!strcmp(k, "ProtectPlayer")) cProtectPlayer = atoi(v) != 0;
+            else if(!strcmp(k, "ProtectNpc")) cProtectNpc = atoi(v) != 0;
+            else if(!strcmp(k, "Radius")) cRadius = (float)atof(v);
+            else if(!strcmp(k, "OnlyNearest")) cOnlyNearest = atoi(v) != 0;
+        }
+        else if(!strcmp(sec, "Crime"))
+        {
+            if(!strcmp(k, "Enabled")) cCrimeRules = atoi(v) != 0;
+            else if(!strcmp(k, "IgnoreCrimeAgainst")) ParseList(v, cIgnore);
+            else if(!strcmp(k, "CareCrimeAgainst")) ParseList(v, cCare);
+        }
+    }
+    fclose(f);
+    if(cRadius < 1.0f) cRadius = 30.0f;
+}
 
 static inline int ModelOf(uintptr_t e) { return *(unsigned short*)(e + 0x26); }
 static inline bool IsCop(int m) { return (m >= 280 && m <= 286) || m == 288; }
@@ -65,9 +146,65 @@ static bool InPedPool(uintptr_t e)
     return false;
 }
 
+static void AssignKill(uintptr_t cop, uintptr_t atk)
+{
+    uintptr_t intel = *(uintptr_t*)(cop + intelOff);
+    if(!intel) return;
+    void* task = TaskNew(0x80);
+    KillCtor(task, (void*)atk, -1, 0, 0, 0, 1);
+    AddResp((void*)intel, task, false);
+}
+
+static void SendCops(uintptr_t victim, uintptr_t atk)
+{
+    if(intelOff < 0) return;
+    float vp[3];
+    if(!PosOf(victim, vp)) return;
+
+    uintptr_t pool = *(uintptr_t*)pPedPoolVar;
+    if(!pool) return;
+    unsigned char* map = *(unsigned char**)(pool + 4);
+    int size = *(int*)(pool + 8);
+
+    uintptr_t best = 0;
+    float bestD = 1e18f, r2 = cRadius * cRadius;
+
+    for(int i = 0; i < size; i++)
+    {
+        if(map[i] & 0x80) continue;
+        uintptr_t cop = (uintptr_t)GetPed((i << 8) | map[i]);
+        if(!cop || cop == victim || cop == atk) continue;
+        if(!IsCop(ModelOf(cop))) continue;
+
+        float cp[3];
+        if(!PosOf(cop, cp)) continue;
+        float dx = cp[0] - vp[0], dy = cp[1] - vp[1];
+        float d2 = dx * dx + dy * dy;
+        if(d2 > r2) continue;
+
+        if(cOnlyNearest) { if(d2 < bestD) { bestD = d2; best = cop; } }
+        else AssignKill(cop, atk);
+    }
+    if(best) AssignKill(best, atk);
+}
+
+struct Pair { uintptr_t v, a; unsigned f; };
+Pair pairs[8];
+int pairIdx = 0;
+
+static bool AlreadyHandled(uintptr_t v, uintptr_t a)
+{
+    for(int i = 0; i < 8; i++)
+        if(pairs[i].v == v && pairs[i].a == a && gFrame - pairs[i].f < 300) return true;
+    pairs[pairIdx] = { v, a, gFrame };
+    pairIdx = (pairIdx + 1) % 8;
+    return false;
+}
+
 DECL_HOOKv(PlayerDamage, void* self, void* ev)
 {
     PlayerDamage(self, ev);
+    if(!cEnabled || !cProtectPlayer) return;
 
     uintptr_t player = *(uintptr_t*)pPlayers;
     if(!player || (uintptr_t)self != player) return;
@@ -76,44 +213,48 @@ DECL_HOOKv(PlayerDamage, void* self, void* ev)
     if(!atk || atk == player || !InPedPool(atk) || IsCop(ModelOf(atk))) return;
 
     if(intelOff < 0) intelOff = FindIntelOff(player);
-    if(intelOff < 0) return;
+    SendCops(player, atk);
+}
 
-    float pp[3];
-    if(!PosOf(player, pp)) return;
+DECL_HOOK(bool, EventDamage_AffectsPed, void* self, void* ped)
+{
+    bool r = EventDamage_AffectsPed(self, ped);
+    if(!r || !cEnabled || !cProtectNpc) return r;
 
-    uintptr_t pool = *(uintptr_t*)pPedPoolVar;
-    if(!pool) return;
-    unsigned char* map = *(unsigned char**)(pool + 4);
-    int size = *(int*)(pool + 8);
+    uintptr_t player = *(uintptr_t*)pPlayers;
+    uintptr_t vic = (uintptr_t)ped;
+    if(!player || !vic || vic == player) return r;
 
-    for(int i = 0; i < size; i++)
+    uintptr_t atk = (uintptr_t)GetSource(self);
+    if(!atk || atk == player || atk == vic || IsCop(ModelOf(atk))) return r;
+    if(AlreadyHandled(vic, atk)) return r;
+    if(!InPedPool(vic) || !InPedPool(atk)) return r;
+
+    if(npcLogCount < 10)
     {
-        if(map[i] & 0x80) continue;
-        uintptr_t cop = (uintptr_t)GetPed((i << 8) | map[i]);
-        if(!cop || cop == player || cop == atk) continue;
-        if(!IsCop(ModelOf(cop))) continue;
-
-        float cp[3];
-        if(!PosOf(cop, cp)) continue;
-        float dx = cp[0] - pp[0], dy = cp[1] - pp[1];
-        if(dx * dx + dy * dy > 30.0f * 30.0f) continue;
-
-        uintptr_t intel = *(uintptr_t*)(cop + intelOff);
-        if(!intel) continue;
-
-        void* task = TaskNew(0x80);
-        KillCtor(task, (void*)atk, -1, 0, 0, 0, 1);
-        AddResp((void*)intel, task, false);
+        npcLogCount++;
+        file_log.Write("NPC diserang: korban=%d penyerang=%d", ModelOf(vic), ModelOf(atk));
     }
+    SendCops(vic, atk);
+    return r;
+}
+
+DECL_HOOK(bool, PoliceDontCare, int type)
+{
+    bool r = PoliceDontCare(type);
+    if(!cEnabled || !cCrimeRules || type < 0 || type >= 64) return r;
+    if(cCare[type]) return false;
+    if(cIgnore[type]) return true;
+    return r;
 }
 
 DECL_HOOKv(TimerUpdate)
 {
     TimerUpdate();
+    gFrame++;
     if(diagDone) return;
     uintptr_t player = *(uintptr_t*)pPlayers;
-    if(!player) return;
-    if(++frameCount < 300) return;
+    if(!player || gFrame < 300) return;
     diagDone = true;
 
     float p[3] = {0, 0, 0};
@@ -123,6 +264,8 @@ DECL_HOOKv(TimerUpdate)
     file_log.Write("model CJ (harus 0): %d", ModelOf(player));
     file_log.Write("pos ok=%d x=%.1f y=%.1f z=%.1f", ok, p[0], p[1], p[2]);
     file_log.Write("offset intelligence: %d", intelOff);
+    file_log.Write("config: enabled=%d player=%d npc=%d radius=%.0f nearest=%d crime=%d",
+                   cEnabled, cProtectPlayer, cProtectNpc, cRadius, cOnlyNearest, cCrimeRules);
 }
 
 ON_MOD_LOAD()
@@ -130,6 +273,8 @@ ON_MOD_LOAD()
     logger->SetTag("PluginKu");
     void* h = aml->GetLibHandle("libGTASA.so");
     if(!h) return;
+
+    LoadConfig();
 
     pPlayers      = aml->GetSym(h, "_ZN6CWorld7PlayersE");
     pPedPoolVar   = aml->GetSym(h, "_ZN6CPools11ms_pPedPoolE");
@@ -141,6 +286,8 @@ ON_MOD_LOAD()
     AddResp   = (AddResp_t)aml->GetSym(h, "_ZN16CPedIntelligence27AddTaskEventResponseNonTempEP5CTaskb");
     uintptr_t pTimer = aml->GetSym(h, "_ZN6CTimer6UpdateEv");
     uintptr_t pDmg   = aml->GetSym(h, "_ZN10CPlayerPed36MakeGroupRespondToPlayerTakingDamageERK12CEventDamage");
+    uintptr_t pAff   = aml->GetSym(h, "_ZNK12CEventDamage10AffectsPedEP4CPed");
+    uintptr_t pCrime = aml->GetSym(h, "_ZN8CPedType39PoliceDontCareAboutCrimesAgainstPedTypeEi");
 
     if(!pPlayers || !pPedPoolVar || !pIntelPoolVar || !GetSource || !GetPed ||
        !TaskNew || !KillCtor || !AddResp || !pTimer || !pDmg)
@@ -151,5 +298,7 @@ ON_MOD_LOAD()
 
     HOOK(TimerUpdate, pTimer);
     HOOK(PlayerDamage, pDmg);
+    if(pAff) HOOK(EventDamage_AffectsPed, pAff);
+    if(pCrime) HOOK(PoliceDontCare, pCrime);
     file_log.Write("Plugin polisi siap");
 }
