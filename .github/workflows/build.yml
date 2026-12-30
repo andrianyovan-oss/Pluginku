@@ -1,0 +1,18 @@
+name: Build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build plugin
+        run: |
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader aml
+          cp main.cpp aml/template_of_mod/
+          cd aml/template_of_mod
+          sed -i 's/-mfloat-abi=softfp//' Android.mk
+          $ANDROID_NDK_LATEST_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk APP_ABI="armeabi-v7a"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin
+          path: aml/template_of_mod/libs
