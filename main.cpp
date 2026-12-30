@@ -7,7 +7,7 @@
 #include <time.h>
 #include <sys/stat.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 1.6, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 1.8, Andrian)
 
 FLogger file_log("log.txt");
 
@@ -15,12 +15,19 @@ FLogger file_log("log.txt");
 #define CFG_FILE CFG_DIR "/PluginKu.ini"
 #define FPS_EST  30
 
+struct CVec { float x, y, z; };
+
 typedef void* (*GetSource_t)(void*);
 typedef void* (*GetPed_t)(int);
 typedef void* (*TaskNew_t)(unsigned);
 typedef void  (*KillCtor_t)(void*, void*, int, unsigned, unsigned, unsigned, int);
 typedef void  (*AddResp_t)(void*, void*, bool);
 typedef void  (*DriveByCtor_t)(void*, void*, void*, float, signed char, signed char, bool);
+typedef void* (*ObjCreate_t)(int, bool);
+typedef void  (*Void1_t)(void*);
+typedef void  (*Attach_t)(void*, void*, CVec, CVec);
+typedef void  (*Req_t)(int, int);
+typedef void  (*LoadAll_t)(bool);
 
 uintptr_t pPlayers = 0, pPedPoolVar = 0, pIntelPoolVar = 0, pVehPoolVar = 0;
 GetSource_t GetSource;
@@ -29,10 +36,17 @@ TaskNew_t TaskNew;
 KillCtor_t KillCtor;
 AddResp_t AddResp;
 DriveByCtor_t DriveByCtor = NULL;
+ObjCreate_t ObjCreate = NULL;
+Void1_t WorldAdd = NULL, WorldRemove = NULL, ObjDelete = NULL;
+Attach_t AttachEnt = NULL;
+Req_t ReqModel = NULL;
+LoadAll_t LoadAllModels = NULL;
+
 int intelOff = -1;
 int vehOff = -1;
 unsigned gFrame = 0;
 bool diagDone = false;
+bool vestReady = false;
 int logCount = 0;
 
 bool cEnabled = true, cProtectPlayer = true, cProtectNpc = true;
@@ -40,6 +54,13 @@ bool cOnlyNearest = false, cCrimeRules = false, cDebug = true, cDriveBy = true;
 float cRadius = 30.0f;
 int cMaxCops = 3, cReactChance = 100, cCooldownSec = 3, cDriveByStyle = 1;
 bool cIgnore[64], cCare[64];
+
+bool cVest = false;
+int cVestModel1 = 1580, cVestModel2 = 1576, cVestChance = 50;
+float cVOffX = 0.0f, cVOffY = 0.0f, cVOffZ = 0.25f;
+float cVRotX = 0.0f, cVRotY = 0.0f, cVRotZ = 0.0f;
+int vestPool[2];
+int vestPoolN = 0;
 
 static void ParseList(const char* v, bool* arr)
 {
@@ -62,6 +83,8 @@ static void WriteDefaultConfig()
           "[Reaction]\nProtectPlayer=1\nProtectNpc=1\nRadius=30\nOnlyNearest=0\n"
           "MaxCops=3\nReactChance=100\nCooldownSec=3\n\n"
           "[DriveBy]\nEnabled=1\nStyle=1\n\n"
+          "[Vest]\nEnabled=0\nModel1=1580\nModel2=1576\nChance=50\n"
+          "OffsetX=0\nOffsetY=0\nOffsetZ=0.25\nRotX=0\nRotY=0\nRotZ=0\n\n"
           "[Crime]\nEnabled=0\nIgnoreCrimeAgainst=\nCareCrimeAgainst=\n", f);
     fclose(f);
 }
@@ -112,6 +135,19 @@ static void LoadConfig()
             if(!strcmp(k, "Enabled")) cDriveBy = atoi(v) != 0;
             else if(!strcmp(k, "Style")) cDriveByStyle = atoi(v);
         }
+        else if(!strcmp(sec, "Vest"))
+        {
+            if(!strcmp(k, "Enabled")) cVest = atoi(v) != 0;
+            else if(!strcmp(k, "Model1") || !strcmp(k, "ModelId")) cVestModel1 = atoi(v);
+            else if(!strcmp(k, "Model2")) cVestModel2 = atoi(v);
+            else if(!strcmp(k, "Chance")) cVestChance = atoi(v);
+            else if(!strcmp(k, "OffsetX")) cVOffX = (float)atof(v);
+            else if(!strcmp(k, "OffsetY")) cVOffY = (float)atof(v);
+            else if(!strcmp(k, "OffsetZ")) cVOffZ = (float)atof(v);
+            else if(!strcmp(k, "RotX")) cVRotX = (float)atof(v);
+            else if(!strcmp(k, "RotY")) cVRotY = (float)atof(v);
+            else if(!strcmp(k, "RotZ")) cVRotZ = (float)atof(v);
+        }
         else if(!strcmp(sec, "Crime"))
         {
             if(!strcmp(k, "Enabled")) cCrimeRules = atoi(v) != 0;
@@ -127,6 +163,8 @@ static void LoadConfig()
     if(cReactChance < 0) cReactChance = 0;
     if(cReactChance > 100) cReactChance = 100;
     if(cCooldownSec < 0) cCooldownSec = 0;
+    if(cVestChance < 0) cVestChance = 0;
+    if(cVestChance > 100) cVestChance = 100;
 }
 
 static inline int ModelOf(uintptr_t e) { return *(unsigned short*)(e + 0x26); }
@@ -308,6 +346,92 @@ static void SendCops(uintptr_t victim, uintptr_t atk)
     }
 }
 
+struct Vest { uintptr_t cop; void* obj; };
+Vest vests[32];
+int nVest = 0;
+
+static void RemoveVestAt(int i)
+{
+    if(vests[i].obj)
+    {
+        WorldRemove(vests[i].obj);
+        ObjDelete(vests[i].obj);
+    }
+    vests[i] = vests[nVest - 1];
+    nVest--;
+}
+
+static void SetupVest()
+{
+    if(!cVest) return;
+    if(!ObjCreate || !WorldAdd || !WorldRemove || !ObjDelete || !AttachEnt || !ReqModel || !LoadAllModels)
+    {
+        file_log.Write("rompi: simbol tidak lengkap");
+        return;
+    }
+    vestPoolN = 0;
+    int cand[2] = { cVestModel1, cVestModel2 };
+    for(int i = 0; i < 2; i++)
+    {
+        if(cand[i] > 0 && cand[i] <= 19999)
+        {
+            ReqModel(cand[i], 2);
+            vestPool[vestPoolN++] = cand[i];
+            file_log.Write("rompi: model %d diminta", cand[i]);
+        }
+    }
+    if(vestPoolN == 0) { file_log.Write("rompi: tidak ada model valid"); return; }
+    LoadAllModels(false);
+    vestReady = true;
+}
+
+static void UpdateVests()
+{
+    for(int i = nVest - 1; i >= 0; i--)
+    {
+        uintptr_t cop = vests[i].cop;
+        if(!InPedPool(cop) || !IsCop(ModelOf(cop))) RemoveVestAt(i);
+    }
+
+    uintptr_t pool = *(uintptr_t*)pPedPoolVar;
+    if(!pool) return;
+    unsigned char* map = *(unsigned char**)(pool + 4);
+    int size = *(int*)(pool + 8);
+
+    for(int i = 0; i < size && nVest < 32; i++)
+    {
+        if(map[i] & 0x80) continue;
+        uintptr_t cop = (uintptr_t)GetPed((i << 8) | map[i]);
+        if(!cop || !IsCop(ModelOf(cop))) continue;
+
+        bool known = false;
+        for(int j = 0; j < nVest; j++) if(vests[j].cop == cop) { known = true; break; }
+        if(known) continue;
+
+        void* obj = NULL;
+        if((rand() % 100) < cVestChance)
+        {
+            int mdl = vestPool[rand() % vestPoolN];
+            obj = ObjCreate(mdl, false);
+            if(obj)
+            {
+                WorldAdd(obj);
+                CVec off = { cVOffX, cVOffY, cVOffZ };
+                CVec rot = { cVRotX, cVRotY, cVRotZ };
+                AttachEnt(obj, (void*)cop, off, rot);
+                if(cDebug && logCount < 40)
+                {
+                    logCount++;
+                    file_log.Write("rompi model %d dipasang ke polisi model %d", mdl, ModelOf(cop));
+                }
+            }
+        }
+        vests[nVest].cop = cop;
+        vests[nVest].obj = obj;
+        nVest++;
+    }
+}
+
 DECL_HOOKv(PlayerDamage, void* self, void* ev)
 {
     PlayerDamage(self, ev);
@@ -367,6 +491,8 @@ DECL_HOOKv(TimerUpdate)
         }
     }
 
+    if(vestReady && cEnabled && (gFrame % 30) == 0) UpdateVests();
+
     if(diagDone || gFrame < 300) return;
     diagDone = true;
 
@@ -381,6 +507,8 @@ DECL_HOOKv(TimerUpdate)
     file_log.Write("config: enabled=%d player=%d npc=%d radius=%.0f maxcops=%d chance=%d cd=%d driveby=%d style=%d crime=%d",
                    cEnabled, cProtectPlayer, cProtectNpc, cRadius, cMaxCops,
                    cReactChance, cCooldownSec, cDriveBy, cDriveByStyle, cCrimeRules);
+    file_log.Write("rompi: enabled=%d model1=%d model2=%d chance=%d", cVest, cVestModel1, cVestModel2, cVestChance);
+    SetupVest();
 }
 
 ON_MOD_LOAD()
@@ -402,6 +530,13 @@ ON_MOD_LOAD()
     KillCtor  = (KillCtor_t)aml->GetSym(h, "_ZN25CTaskComplexKillPedOnFootC2EP4CPedijjji");
     AddResp   = (AddResp_t)aml->GetSym(h, "_ZN16CPedIntelligence27AddTaskEventResponseNonTempEP5CTaskb");
     DriveByCtor = (DriveByCtor_t)aml->GetSym(h, "_ZN22CTaskSimpleGangDriveByC2EP7CEntityPK7CVectorfaab");
+    ObjCreate = (ObjCreate_t)aml->GetSym(h, "_ZN7CObject6CreateEib");
+    WorldAdd  = (Void1_t)aml->GetSym(h, "_ZN6CWorld3AddEP7CEntity");
+    WorldRemove = (Void1_t)aml->GetSym(h, "_ZN6CWorld6RemoveEP7CEntity");
+    ObjDelete = (Void1_t)aml->GetSym(h, "_ZN7CObjectD0Ev");
+    AttachEnt = (Attach_t)aml->GetSym(h, "_ZN9CPhysical20AttachEntityToEntityEP7CEntity7CVectorS2_");
+    ReqModel  = (Req_t)aml->GetSym(h, "_ZN10CStreaming12RequestModelEii");
+    LoadAllModels = (LoadAll_t)aml->GetSym(h, "_ZN10CStreaming22LoadAllRequestedModelsEb");
     uintptr_t pTimer = aml->GetSym(h, "_ZN6CTimer6UpdateEv");
     uintptr_t pDmg   = aml->GetSym(h, "_ZN10CPlayerPed36MakeGroupRespondToPlayerTakingDamageERK12CEventDamage");
     uintptr_t pAff   = aml->GetSym(h, "_ZNK12CEventDamage10AffectsPedEP4CPed");
