@@ -9,7 +9,7 @@
 #include <time.h>
 #include <sys/stat.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 2.4, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 2.5, Andrian)
 
 FLogger file_log("log.txt");
 
@@ -62,7 +62,7 @@ bool diagDone = false;
 bool vestReady = false;
 bool boneFns = false;
 int logCount = 0;
-time_t cfgMtime = 0;
+unsigned long cfgHash = 0;
 
 bool cEnabled = true, cProtectPlayer = true, cProtectNpc = true;
 bool cOnlyNearest = false, cCrimeRules = false, cDebug = true, cDriveBy = true;
@@ -442,12 +442,23 @@ static void NoCollision(void* obj)
 
 static inline bool BoneMode() { return cVBoneMat && boneFns; }
 
+static unsigned long HashFile()
+{
+    FILE* f = fopen(CFG_FILE, "rb");
+    if(!f) return 0;
+    unsigned long h = 5381;
+    int c;
+    while((c = fgetc(f)) != EOF) h = h * 33 + (unsigned)c;
+    fclose(f);
+    return h;
+}
+
 static void CheckReload()
 {
-    struct stat st;
-    if(stat(CFG_FILE, &st) != 0) return;
-    if(st.st_mtime == cfgMtime) return;
-    cfgMtime = st.st_mtime;
+    if((gFrame % 20) != 0) return;
+    unsigned long h = HashFile();
+    if(h == 0 || h == cfgHash) return;
+    cfgHash = h;
     LoadConfig(true);
     for(int i = 0; i < nVest; i++)
     {
@@ -661,13 +672,7 @@ static bool ApplyBoneMatrix(uintptr_t obj, uintptr_t cop)
     float c2[3] = { cz*sy*cx + sz*sx, sz*sy*cx - cz*sx, cy*cx };
     float off[3] = { cVOffX, cVOffY, cVOffZ };
 
-    float R[3][3];
     const float* cs[4] = { c0, c1, c2, off };
-    for(int k = 0; k < 4; k++)
-    {
-        const float* v = cs[k];
-        R[k < 3 ? k : 0][0] = 0;
-    }
     float r[3], u[3], a[3], p[3];
     float* outs[4] = { r, u, a, p };
     for(int k = 0; k < 4; k++)
@@ -677,7 +682,6 @@ static bool ApplyBoneMatrix(uintptr_t obj, uintptr_t cop)
         outs[k][1] = v[0]*B[1] + v[1]*B[5] + v[2]*B[9];
         outs[k][2] = v[0]*B[2] + v[1]*B[6] + v[2]*B[10];
     }
-    (void)R;
     for(int i = 0; i < 3; i++) { r[i] *= cVScX; u[i] *= cVScY; a[i] *= cVScZ; }
     float pos[3] = { B[12] + p[0], B[13] + p[1], B[14] + p[2] };
 
@@ -833,8 +837,7 @@ ON_MOD_LOAD()
 
     srand((unsigned)time(NULL));
     LoadConfig(false);
-    struct stat st;
-    if(stat(CFG_FILE, &st) == 0) cfgMtime = st.st_mtime;
+    cfgHash = HashFile();
 
     pPlayers      = aml->GetSym(h, "_ZN6CWorld7PlayersE");
     pPedPoolVar   = aml->GetSym(h, "_ZN6CPools11ms_pPedPoolE");
@@ -879,5 +882,5 @@ ON_MOD_LOAD()
     if(pAff) HOOK(EventDamage_AffectsPed, pAff);
     if(pCrime) HOOK(PoliceDontCare, pCrime);
     if(pObjPR) HOOK(ObjPreRender, pObjPR);
-    file_log.Write("Plugin polisi siap (v2.4)");
+    file_log.Write("Plugin polisi siap (v2.5)");
 }
