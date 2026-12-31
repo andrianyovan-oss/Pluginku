@@ -9,7 +9,7 @@
 #include <time.h>
 #include <sys/stat.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 2.3, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 2.4, Andrian)
 
 FLogger file_log("log.txt");
 
@@ -33,6 +33,9 @@ typedef void  (*Req_t)(int, int);
 typedef void  (*LoadAll_t)(bool);
 typedef void  (*BonePos_t)(void*, CVec*, unsigned, bool);
 typedef bool  (*Valid_t)(void*);
+typedef void* (*GetHier_t)(void*);
+typedef void* (*MatArr_t)(void*);
+typedef int   (*HierIdx_t)(void*, int);
 
 uintptr_t pPlayers = 0, pPedPoolVar = 0, pIntelPoolVar = 0, pVehPoolVar = 0;
 GetSource_t GetSource;
@@ -42,18 +45,22 @@ KillCtor_t KillCtor;
 AddResp_t AddResp;
 DriveByCtor_t DriveByCtor = NULL;
 ObjCreate_t ObjCreate = NULL;
-Void1_t WorldAdd = NULL, WorldRemove = NULL, ObjDelete = NULL, MatUpdateRW = NULL;
+Void1_t WorldAdd = NULL, WorldRemove = NULL, ObjDelete = NULL, MatUpdateRW = NULL, UpdRwFrame = NULL;
 Attach_t AttachEnt = NULL;
 Req_t ReqModel = NULL;
 LoadAll_t LoadAllModels = NULL;
 BonePos_t BonePos = NULL;
 Valid_t IsObjValid = NULL;
+GetHier_t GetHier = NULL;
+MatArr_t GetMatArr = NULL;
+HierIdx_t HierIdx = NULL;
 
 int intelOff = -1;
 int vehOff = -1;
 unsigned gFrame = 0;
 bool diagDone = false;
 bool vestReady = false;
+bool boneFns = false;
 int logCount = 0;
 time_t cfgMtime = 0;
 
@@ -63,7 +70,7 @@ float cRadius = 30.0f;
 int cMaxCops = 3, cReactChance = 100, cCooldownSec = 3, cDriveByStyle = 1;
 bool cIgnore[64], cCare[64];
 
-bool cVest = false, cVFollow = true;
+bool cVest = false, cVFollow = true, cVBoneMat = true;
 int cVestModel1 = 1580, cVestModel2 = 1576, cVestChance = 50, cVBone = 3;
 int cVBone2 = -1;
 float cVBlend = 0.5f;
@@ -96,7 +103,7 @@ static void WriteDefaultConfig()
           "MaxCops=3\nReactChance=100\nCooldownSec=3\n\n"
           "[DriveBy]\nEnabled=1\nStyle=1\n\n"
           "[Vest]\nEnabled=0\nModel1=1580\nModel2=1576\nChance=50\n"
-          "BoneFollow=1\nBone=3\nBone2=4\nBoneBlend=0.5\n"
+          "BoneMatrix=1\nBoneFollow=1\nBone=3\nBone2=4\nBoneBlend=0.5\n"
           "OffsetX=0\nOffsetY=0\nOffsetZ=0\nRotX=0\nRotY=0\nRotZ=0\n"
           "ScaleX=1\nScaleY=1\nScaleZ=1\n\n"
           "[Crime]\nEnabled=0\nIgnoreCrimeAgainst=\nCareCrimeAgainst=\n", f);
@@ -170,6 +177,7 @@ static void LoadConfig(bool reload)
             else if(!reload && (!strcmp(k, "Model1") || !strcmp(k, "ModelId"))) cVestModel1 = atoi(v);
             else if(!reload && !strcmp(k, "Model2")) cVestModel2 = atoi(v);
             else if(!strcmp(k, "Chance")) cVestChance = atoi(v);
+            else if(!strcmp(k, "BoneMatrix")) cVBoneMat = atoi(v) != 0;
             else if(!strcmp(k, "BoneFollow")) cVFollow = atoi(v) != 0;
             else if(!strcmp(k, "Bone")) cVBone = atoi(v);
             else if(!strcmp(k, "Bone2")) cVBone2 = atoi(v);
@@ -432,6 +440,8 @@ static void NoCollision(void* obj)
     if((*fl & 0x81) == 0x81) *fl &= ~1u;
 }
 
+static inline bool BoneMode() { return cVBoneMat && boneFns; }
+
 static void CheckReload()
 {
     struct stat st;
@@ -445,7 +455,8 @@ static void CheckReload()
         vests[i].last.y = 1e9f;
         vests[i].last.z = 1e9f;
     }
-    file_log.Write("config rompi dimuat ulang: bone=%d/%d blend=%.2f off=%.2f %.2f %.2f rot=%.2f %.2f %.2f scale=%.2f %.2f %.2f",
+    file_log.Write("config rompi dimuat ulang: mode=%s bone=%d/%d blend=%.2f off=%.2f %.2f %.2f rot=%.2f %.2f %.2f scale=%.2f %.2f %.2f",
+                   BoneMode() ? "matriks-tulang" : "lama",
                    cVBone, cVBone2, cVBlend, cVOffX, cVOffY, cVOffZ,
                    cVRotX, cVRotY, cVRotZ, cVScX, cVScY, cVScZ);
 }
@@ -506,9 +517,9 @@ static void SetupVest()
     if(vestPoolN == 0) { file_log.Write("rompi: tidak ada model valid"); return; }
     LoadAllModels(false);
     vestReady = true;
-    file_log.Write("rompi: follow=%d bone=%d/%d bonepos=%d objvalid=%d scale=%d updrw=%d",
-                   cVFollow, cVBone, cVBone2, BonePos != NULL, IsObjValid != NULL,
-                   vestScaleOn, MatUpdateRW != NULL);
+    file_log.Write("rompi: bonematrix=%d (fns=%d) follow=%d bone=%d/%d bonepos=%d objvalid=%d scale=%d updrw=%d updframe=%d",
+                   cVBoneMat, boneFns, cVFollow, cVBone, cVBone2, BonePos != NULL, IsObjValid != NULL,
+                   vestScaleOn, MatUpdateRW != NULL, UpdRwFrame != NULL);
 }
 
 static void FollowVests()
@@ -551,6 +562,8 @@ static void FollowVests()
             continue;
         }
 
+        if(BoneMode()) continue;
+
         CVec off;
         if(!VestOffset(cop, &off)) off = { cVOffX, cVOffY, cVOffZ };
         float d = fabsf(off.x - vests[i].last.x) + fabsf(off.y - vests[i].last.y) + fabsf(off.z - vests[i].last.z);
@@ -589,8 +602,16 @@ static void DiscoverVests()
             {
                 WorldAdd(obj);
                 CVec rot = { cVRotX, cVRotY, cVRotZ };
-                CVec bo;
-                if(VestOffset(cop, &bo)) off = bo;
+                if(BoneMode())
+                {
+                    off = { 0, 0, 0 };
+                    rot = { 0, 0, 0 };
+                }
+                else
+                {
+                    CVec bo;
+                    if(VestOffset(cop, &bo)) off = bo;
+                }
                 AttachEnt(obj, (void*)cop, off, rot);
                 NoCollision(obj);
                 active++;
@@ -617,10 +638,77 @@ static void ScaleAxis(float* v, float s)
     v[0] *= k; v[1] *= k; v[2] *= k;
 }
 
+static bool ApplyBoneMatrix(uintptr_t obj, uintptr_t cop)
+{
+    uintptr_t clump = *(uintptr_t*)(cop + 0x18);
+    if(!clump) return false;
+    void* hier = GetHier((void*)clump);
+    if(!hier) return false;
+    int idx = HierIdx(hier, cVBone);
+    if(idx < 0 || idx > 64) return false;
+    void* arr = GetMatArr(hier);
+    if(!arr) return false;
+    float* B = (float*)((uintptr_t)arr + (uintptr_t)idx * 0x40);
+    float* m = *(float**)(obj + 0x14);
+    if(!m) return false;
+
+    const float d2r = 0.0174532925f;
+    float cx = cosf(cVRotX * d2r), sx = sinf(cVRotX * d2r);
+    float cy = cosf(cVRotY * d2r), sy = sinf(cVRotY * d2r);
+    float cz = cosf(cVRotZ * d2r), sz = sinf(cVRotZ * d2r);
+    float c0[3] = { cz*cy, sz*cy, -sy };
+    float c1[3] = { cz*sy*sx - sz*cx, sz*sy*sx + cz*cx, cy*sx };
+    float c2[3] = { cz*sy*cx + sz*sx, sz*sy*cx - cz*sx, cy*cx };
+    float off[3] = { cVOffX, cVOffY, cVOffZ };
+
+    float R[3][3];
+    const float* cs[4] = { c0, c1, c2, off };
+    for(int k = 0; k < 4; k++)
+    {
+        const float* v = cs[k];
+        R[k < 3 ? k : 0][0] = 0;
+    }
+    float r[3], u[3], a[3], p[3];
+    float* outs[4] = { r, u, a, p };
+    for(int k = 0; k < 4; k++)
+    {
+        const float* v = cs[k];
+        outs[k][0] = v[0]*B[0] + v[1]*B[4] + v[2]*B[8];
+        outs[k][1] = v[0]*B[1] + v[1]*B[5] + v[2]*B[9];
+        outs[k][2] = v[0]*B[2] + v[1]*B[6] + v[2]*B[10];
+    }
+    (void)R;
+    for(int i = 0; i < 3; i++) { r[i] *= cVScX; u[i] *= cVScY; a[i] *= cVScZ; }
+    float pos[3] = { B[12] + p[0], B[13] + p[1], B[14] + p[2] };
+
+    for(int pass = 0; pass < 2; pass++)
+    {
+        float* t = m;
+        if(pass == 1)
+        {
+            t = *(float**)((uintptr_t)m + 0x40);
+            if(!t) break;
+        }
+        t[0] = r[0]; t[1] = r[1]; t[2] = r[2];
+        t[4] = u[0]; t[5] = u[1]; t[6] = u[2];
+        t[8] = a[0]; t[9] = a[1]; t[10] = a[2];
+        t[12] = pos[0]; t[13] = pos[1]; t[14] = pos[2];
+        if(pass == 1)
+        {
+            unsigned* fl = (unsigned*)(t + 3);
+            *fl = (*fl & ~0x20003u) | 1u;
+        }
+    }
+    if(UpdRwFrame) UpdRwFrame((void*)obj);
+    return true;
+}
+
+static bool boneModeLogged = false, boneModeFailLogged = false;
+
 DECL_HOOKv(ObjPreRender, void* self)
 {
     ObjPreRender(self);
-    if(!vestReady || !vestScaleOn || !self) return;
+    if(!vestReady || !self) return;
 
     uintptr_t o = (uintptr_t)self;
     int m = ModelOf(o);
@@ -628,12 +716,29 @@ DECL_HOOKv(ObjPreRender, void* self)
     for(int i = 0; i < vestPoolN; i++) if(vestPool[i] == m) { mine = true; break; }
     if(!mine) return;
 
+    if(BoneMode())
+    {
+        for(int i = 0; i < nVest; i++)
+        {
+            if(vests[i].obj != self) continue;
+            if(ApplyBoneMatrix(o, vests[i].cop))
+            {
+                if(!boneModeLogged) { boneModeLogged = true; file_log.Write("rompi: matriks tulang dipakai"); }
+                return;
+            }
+            if(!boneModeFailLogged) { boneModeFailLogged = true; file_log.Write("rompi: matriks tulang gagal, fallback"); }
+            break;
+        }
+    }
+
+    if(!vestScaleOn) return;
     uintptr_t mat = *(uintptr_t*)(o + 0x14);
     if(!mat) return;
     ScaleAxis((float*)mat, cVScX);
     ScaleAxis((float*)(mat + 0x10), cVScY);
     ScaleAxis((float*)(mat + 0x20), cVScZ);
     if(MatUpdateRW) MatUpdateRW((void*)mat);
+    if(UpdRwFrame) UpdRwFrame(self);
 }
 
 DECL_HOOKv(PlayerDamage, void* self, void* ev)
@@ -697,7 +802,7 @@ DECL_HOOKv(TimerUpdate)
 
     if(vestReady && cEnabled)
     {
-        if((gFrame % 90) == 0) CheckReload();
+        CheckReload();
         FollowVests();
         if((gFrame % 30) == 0) DiscoverVests();
     }
@@ -751,6 +856,11 @@ ON_MOD_LOAD()
     BonePos   = (BonePos_t)aml->GetSym(h, "_ZN4CPed15GetBonePositionER5RwV3djb");
     IsObjValid = (Valid_t)aml->GetSym(h, "_Z20IsObjectPointerValidP7CObject");
     MatUpdateRW = (Void1_t)aml->GetSym(h, "_ZNK7CMatrix8UpdateRWEv");
+    UpdRwFrame = (Void1_t)aml->GetSym(h, "_ZN7CEntity13UpdateRwFrameEv");
+    GetHier   = (GetHier_t)aml->GetSym(h, "_Z29GetAnimHierarchyFromSkinClumpP7RpClump");
+    GetMatArr = (MatArr_t)aml->GetSym(h, "_Z30RpHAnimHierarchyGetMatrixArrayP16RpHAnimHierarchy");
+    HierIdx   = (HierIdx_t)aml->GetSym(h, "_Z17RpHAnimIDGetIndexP16RpHAnimHierarchyi");
+    boneFns = GetHier && GetMatArr && HierIdx && UpdRwFrame;
     uintptr_t pTimer = aml->GetSym(h, "_ZN6CTimer6UpdateEv");
     uintptr_t pObjPR = aml->GetSym(h, "_ZN7CObject9PreRenderEv");
     uintptr_t pDmg   = aml->GetSym(h, "_ZN10CPlayerPed36MakeGroupRespondToPlayerTakingDamageERK12CEventDamage");
@@ -769,5 +879,5 @@ ON_MOD_LOAD()
     if(pAff) HOOK(EventDamage_AffectsPed, pAff);
     if(pCrime) HOOK(PoliceDontCare, pCrime);
     if(pObjPR) HOOK(ObjPreRender, pObjPR);
-    file_log.Write("Plugin polisi siap");
+    file_log.Write("Plugin polisi siap (v2.4)");
 }
