@@ -9,13 +9,14 @@
 #include <time.h>
 #include <sys/stat.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 2.0, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 2.1, Andrian)
 
 FLogger file_log("log.txt");
 
 #define CFG_DIR  "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/configs"
 #define CFG_FILE CFG_DIR "/PluginKu.ini"
 #define FPS_EST  30
+#define MAX_ACTIVE_VESTS 12
 
 struct CVec { float x, y, z; };
 
@@ -31,6 +32,7 @@ typedef void  (*Attach_t)(void*, void*, CVec, CVec);
 typedef void  (*Req_t)(int, int);
 typedef void  (*LoadAll_t)(bool);
 typedef void  (*BonePos_t)(void*, CVec*, unsigned, bool);
+typedef bool  (*Valid_t)(void*);
 
 uintptr_t pPlayers = 0, pPedPoolVar = 0, pIntelPoolVar = 0, pVehPoolVar = 0;
 GetSource_t GetSource;
@@ -45,6 +47,7 @@ Attach_t AttachEnt = NULL;
 Req_t ReqModel = NULL;
 LoadAll_t LoadAllModels = NULL;
 BonePos_t BonePos = NULL;
+Valid_t IsObjValid = NULL;
 
 int intelOff = -1;
 int vehOff = -1;
@@ -358,8 +361,22 @@ struct Vest { uintptr_t cop; void* obj; CVec last; };
 Vest vests[32];
 int nVest = 0;
 
+static bool ObjValid(void* o)
+{
+    if(!o || ((uintptr_t)o & 3)) return false;
+    if(IsObjValid && !IsObjValid(o)) return false;
+    int m = ModelOf((uintptr_t)o);
+    for(int i = 0; i < vestPoolN; i++) if(vestPool[i] == m) return true;
+    return false;
+}
+
 static void KillObj(void* obj)
 {
+    if(!ObjValid(obj))
+    {
+        if(cDebug && logCount < 40) { logCount++; file_log.Write("rompi: objek sudah dibuang game, tidak dihapus lagi"); }
+        return;
+    }
     WorldRemove(obj);
     ObjDelete(obj);
 }
@@ -369,6 +386,13 @@ static void RemoveVestAt(int i)
     if(vests[i].obj) KillObj(vests[i].obj);
     vests[i] = vests[nVest - 1];
     nVest--;
+}
+
+static int ActiveVests()
+{
+    int c = 0;
+    for(int i = 0; i < nVest; i++) if(vests[i].obj) c++;
+    return c;
 }
 
 static void NoCollision(void* obj)
@@ -424,7 +448,8 @@ static void SetupVest()
     if(vestPoolN == 0) { file_log.Write("rompi: tidak ada model valid"); return; }
     LoadAllModels(false);
     vestReady = true;
-    file_log.Write("rompi: follow=%d bone=%d bonepos=%d", cVFollow, cVBone, BonePos != NULL);
+    file_log.Write("rompi: follow=%d bone=%d bonepos=%d objvalid=%d",
+                   cVFollow, cVBone, BonePos != NULL, IsObjValid != NULL);
 }
 
 static void FollowVests()
@@ -453,6 +478,13 @@ static void FollowVests()
 
         if(!vests[i].obj) continue;
 
+        if(!ObjValid(vests[i].obj))
+        {
+            vests[i].obj = NULL;
+            if(cDebug && logCount < 40) { logCount++; file_log.Write("rompi: objek dibuang game, dilepas dari daftar"); }
+            continue;
+        }
+
         if(CopInVehicle(cop))
         {
             KillObj(vests[i].obj);
@@ -476,6 +508,7 @@ static void DiscoverVests()
     if(!pool) return;
     unsigned char* map = *(unsigned char**)(pool + 4);
     int size = *(int*)(pool + 8);
+    int active = ActiveVests();
 
     for(int i = 0; i < size && nVest < 32; i++)
     {
@@ -489,7 +522,7 @@ static void DiscoverVests()
 
         void* obj = NULL;
         CVec off = { cVOffX, cVOffY, cVOffZ };
-        if(!CopInVehicle(cop) && (rand() % 100) < cVestChance)
+        if(active < MAX_ACTIVE_VESTS && !CopInVehicle(cop) && (rand() % 100) < cVestChance)
         {
             int mdl = vestPool[rand() % vestPoolN];
             obj = ObjCreate(mdl, false);
@@ -500,14 +533,14 @@ static void DiscoverVests()
                 CVec bo;
                 if(VestOffset(cop, &bo)) off = bo;
                 AttachEnt(obj, (void*)cop, off, rot);
+                NoCollision(obj);
+                active++;
                 if(cDebug && logCount < 40)
                 {
                     logCount++;
-                    file_log.Write("flags rompi sebelum=%08x", *(uint32_t*)((uintptr_t)obj + 0x1C));
                     file_log.Write("rompi model %d ke polisi %d off=%.2f %.2f %.2f",
                                    mdl, ModelOf(cop), off.x, off.y, off.z);
                 }
-                NoCollision(obj);
             }
         }
         vests[nVest].cop = cop;
@@ -627,6 +660,7 @@ ON_MOD_LOAD()
     ReqModel  = (Req_t)aml->GetSym(h, "_ZN10CStreaming12RequestModelEii");
     LoadAllModels = (LoadAll_t)aml->GetSym(h, "_ZN10CStreaming22LoadAllRequestedModelsEb");
     BonePos   = (BonePos_t)aml->GetSym(h, "_ZN4CPed15GetBonePositionER5RwV3djb");
+    IsObjValid = (Valid_t)aml->GetSym(h, "_Z20IsObjectPointerValidP7CObject");
     uintptr_t pTimer = aml->GetSym(h, "_ZN6CTimer6UpdateEv");
     uintptr_t pDmg   = aml->GetSym(h, "_ZN10CPlayerPed36MakeGroupRespondToPlayerTakingDamageERK12CEventDamage");
     uintptr_t pAff   = aml->GetSym(h, "_ZNK12CEventDamage10AffectsPedEP4CPed");
