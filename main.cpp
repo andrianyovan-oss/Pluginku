@@ -9,7 +9,7 @@
 #include <time.h>
 #include <sys/stat.h>
 
-MYMOD(com.andrian.pluginku, PluginKu, 2.1, Andrian)
+MYMOD(com.andrian.pluginku, PluginKu, 2.2, Andrian)
 
 FLogger file_log("log.txt");
 
@@ -55,6 +55,7 @@ unsigned gFrame = 0;
 bool diagDone = false;
 bool vestReady = false;
 int logCount = 0;
+time_t cfgMtime = 0;
 
 bool cEnabled = true, cProtectPlayer = true, cProtectNpc = true;
 bool cOnlyNearest = false, cCrimeRules = false, cDebug = true, cDriveBy = true;
@@ -97,11 +98,17 @@ static void WriteDefaultConfig()
     fclose(f);
 }
 
-static void LoadConfig()
+static void LoadConfig(bool reload)
 {
-    mkdir(CFG_DIR, 0777);
-    FILE* f = fopen(CFG_FILE, "r");
-    if(!f) { WriteDefaultConfig(); f = fopen(CFG_FILE, "r"); if(!f) return; }
+    FILE* f;
+    if(!reload)
+    {
+        mkdir(CFG_DIR, 0777);
+        f = fopen(CFG_FILE, "r");
+        if(!f) { WriteDefaultConfig(); f = fopen(CFG_FILE, "r"); }
+    }
+    else f = fopen(CFG_FILE, "r");
+    if(!f) return;
 
     char line[256], sec[64] = "";
     while(fgets(line, sizeof(line), f))
@@ -122,6 +129,8 @@ static void LoadConfig()
         *eq = 0;
         const char* k = s;
         const char* v = eq + 1;
+
+        if(reload && strcmp(sec, "Vest")) continue;
 
         if(!strcmp(sec, "Main"))
         {
@@ -145,9 +154,9 @@ static void LoadConfig()
         }
         else if(!strcmp(sec, "Vest"))
         {
-            if(!strcmp(k, "Enabled")) cVest = atoi(v) != 0;
-            else if(!strcmp(k, "Model1") || !strcmp(k, "ModelId")) cVestModel1 = atoi(v);
-            else if(!strcmp(k, "Model2")) cVestModel2 = atoi(v);
+            if(!reload && !strcmp(k, "Enabled")) cVest = atoi(v) != 0;
+            else if(!reload && (!strcmp(k, "Model1") || !strcmp(k, "ModelId"))) cVestModel1 = atoi(v);
+            else if(!reload && !strcmp(k, "Model2")) cVestModel2 = atoi(v);
             else if(!strcmp(k, "Chance")) cVestChance = atoi(v);
             else if(!strcmp(k, "BoneFollow")) cVFollow = atoi(v) != 0;
             else if(!strcmp(k, "Bone")) cVBone = atoi(v);
@@ -401,6 +410,23 @@ static void NoCollision(void* obj)
     if((*fl & 0x81) == 0x81) *fl &= ~1u;
 }
 
+static void CheckReload()
+{
+    struct stat st;
+    if(stat(CFG_FILE, &st) != 0) return;
+    if(st.st_mtime == cfgMtime) return;
+    cfgMtime = st.st_mtime;
+    LoadConfig(true);
+    for(int i = 0; i < nVest; i++)
+    {
+        vests[i].last.x = 1e9f;
+        vests[i].last.y = 1e9f;
+        vests[i].last.z = 1e9f;
+    }
+    file_log.Write("config rompi dimuat ulang: bone=%d off=%.2f %.2f %.2f rot=%.2f %.2f %.2f",
+                   cVBone, cVOffX, cVOffY, cVOffZ, cVRotX, cVRotY, cVRotZ);
+}
+
 static bool VestOffset(uintptr_t cop, CVec* out)
 {
     if(!cVFollow || !BonePos) return false;
@@ -493,7 +519,7 @@ static void FollowVests()
         }
 
         CVec off;
-        if(!VestOffset(cop, &off)) continue;
+        if(!VestOffset(cop, &off)) off = { cVOffX, cVOffY, cVOffZ };
         float d = fabsf(off.x - vests[i].last.x) + fabsf(off.y - vests[i].last.y) + fabsf(off.z - vests[i].last.z);
         if(d < 0.01f) continue;
         AttachEnt(vests[i].obj, (void*)cop, off, rot);
@@ -611,6 +637,7 @@ DECL_HOOKv(TimerUpdate)
 
     if(vestReady && cEnabled)
     {
+        if((gFrame % 90) == 0) CheckReload();
         FollowVests();
         if((gFrame % 30) == 0) DiscoverVests();
     }
@@ -640,7 +667,9 @@ ON_MOD_LOAD()
     if(!h) return;
 
     srand((unsigned)time(NULL));
-    LoadConfig();
+    LoadConfig(false);
+    struct stat st;
+    if(stat(CFG_FILE, &st) == 0) cfgMtime = st.st_mtime;
 
     pPlayers      = aml->GetSym(h, "_ZN6CWorld7PlayersE");
     pPedPoolVar   = aml->GetSym(h, "_ZN6CPools11ms_pPedPoolE");
